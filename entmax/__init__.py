@@ -23,3 +23,12 @@ from entmax.losses import (
     EntmaxBisectLoss,
     NormmaxBisectLoss
 )
+from entmax.sharded import (
+    sharded_sparsemax,
+    sharded_sparsemax_parts,
+    ShardedSparsemax,
+    sparsemax_sharded,
+    distributed_sparsemax,
+    SparsemaxSharded,
+    DistributedSparsemax,
+)

@@ -339,3 +339,19 @@ class Entmax15(nn.Module):
 
     def forward(self, X):
         return entmax15(X, dim=self.dim, k=self.k, return_support_size=self.return_support_size)
+
+
+# Vocabulary-sharded (multi-process) sparsemax support.  Re-exported here so
+# the distributed API is reachable from ``entmax.activations`` as well; the
+# implementation and protocol live in ``entmax/sharded.py``.  Imported at
+# the bottom because ``entmax.sharded`` imports the exact ``sparsemax`` from
+# this module.
+from .sharded import (  # noqa: E402
+    sharded_sparsemax,
+    sharded_sparsemax_parts,
+    ShardedSparsemax,
+    sparsemax_sharded,
+    distributed_sparsemax,
+    SparsemaxSharded,
+    DistributedSparsemax,
+)

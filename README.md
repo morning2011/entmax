@@ -70,6 +70,60 @@ In [6]: grad(p[0, 0], alpha)
 Out[6]: (tensor(-0.2562),)
 ```
 
+## Vocabulary-sharded sparsemax (multi-process CPU)
+
+When the vocabulary axis of sparse attention is split across several CPU
+training processes, calling `sparsemax` independently on each shard
+normalizes every fragment to total mass `1`, so stitching two shards gives
+row mass `2` and the backward gradients are wrong.
+
+`entmax.sharded.sharded_sparsemax` is a collective that computes the
+*joint* sparsemax over all vocabulary fragments. Each process keeps only its
+own slice; the protocol coordinates the global threshold and the backward
+support mean by all-reducing a few per-row scalars (row maxima, threshold
+sums, active counts/sums). No full vocabulary or all logits are ever
+exchanged — every collective tensor has at most `2 * B` elements for `B`
+rows. Shard widths may differ (an empty shard is allowed), and forward and
+backward are always finite. For float64 inputs the stitched attention and
+input gradients match the unsharded `sparsemax` to machine precision
+(`max abs diff < 1e-8` by a wide margin; the bundled two-process test
+reports `0` for forward and `<= 5e-16` for gradients).
+
+Each rank initializes a `gloo` process group and calls the function with its
+own fragment; the returned fragment is concatenated along the sharded dim:
+
+```python
+# worker process, rank in 0..world_size-1
+import torch, torch.distributed as dist
+from entmax import sharded_sparsemax
+
+dist.init_process_group("gloo", init_method="tcp://127.0.0.1:<port>",
+                        rank=rank, world_size=world_size)
+
+# x_shard: this process's vocabulary slice, e.g. logits[..., start:end]
+x_shard.requires_grad_(True)
+p_shard = sharded_sparsemax(x_shard, dim=-1)          # collective
+p_shard.backward(grad_output_shard)                    # coordinated backward
+# p_shard / x_shard.grad are the local pieces; concatenate across ranks
+# along dim=-1 to obtain the full attention and input gradient.
+```
+
+The same API is available as the `ShardedSparsemax` module and under the
+aliases `sparsemax_sharded`, `distributed_sparsemax`, `SparsemaxSharded`,
+`DistributedSparsemax` (also importable from `entmax.distributed` and
+`entmax.activations`). If no process group is initialized, the call falls
+back to the exact single-tensor `sparsemax`.
+
+For single-process coordination of an explicit list of shards (or custom
+IPC), use `sharded_sparsemax_parts([x0, x1, ...], dim=-1)`, which runs the
+same scalar-aggregation protocol locally and returns the list of output
+fragments.
+
+The end-to-end two-process check lives in `entmax/test_sharded.py`
+(`pytest entmax/test_sharded.py`) and can be run standalone with
+`.venv/bin/python verify_sharded.py`. Existing full-tensor calls to
+`sparsemax` / `Sparsemax` are unchanged.
+
 ## Installation
 
 ```
