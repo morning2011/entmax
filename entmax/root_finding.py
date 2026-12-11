@@ -208,11 +208,12 @@ class BudgetBisectFunction(Function):
         if not isinstance(budget, torch.Tensor):
             budget = torch.tensor(budget, dtype=X.dtype, device=X.device)
 
-        budget_shape = list(X.shape)
-        budget_shape[dim] = 1
-        budget = budget.expand(*budget_shape)
+        budget_shape = budget.shape
+        budget_shape_expanded = list(X.shape)
+        budget_shape_expanded[dim] = 1
+        budget_expanded = budget.expand(*budget_shape_expanded)
 
-        ctx.budget = budget
+        ctx.budget_shape = tuple(budget_shape)
         ctx.dim = dim
 
         max_val, _ = X.max(dim=dim, keepdim=True)
@@ -220,8 +221,8 @@ class BudgetBisectFunction(Function):
 
         # If tau = max_val - B/N, X-tau <= B/N, hence sum(max(0, X-tau)) <= B.
         # If tau = min_val - B/N, X-tau >= B/N, hence sum(min(1, X-tau)) >= B.
-        tau_lo = min_val - budget / X.shape[dim]
-        tau_hi = max_val - budget / X.shape[dim]
+        tau_lo = min_val - budget_expanded / X.shape[dim]
+        tau_hi = max_val - budget_expanded / X.shape[dim]
 
         # f_lo = (torch.clamp(X - tau_lo, min=0, max=1).sum(dim).unsqueeze(dim)
         #         - budget)
@@ -231,9 +232,27 @@ class BudgetBisectFunction(Function):
             dm /= 2
             tau_m = tau_lo + dm
             p_m = torch.clamp(X - tau_m, min=0, max=1)
-            f_m = p_m.sum(dim).unsqueeze(dim) - budget
+            f_m = p_m.sum(dim).unsqueeze(dim) - budget_expanded
             mask = (f_m >= 0)
             tau_lo = torch.where(mask, tau_m, tau_lo)
+
+        # Exactify the equality constraint. The bisection has identified the
+        # partition of the coordinates into lower (p=0), saturated (p=1) and
+        # active (0 < p < 1) sets. On that partition the threshold has a
+        # closed form, so recomputing P with it makes P.sum(dim) match the
+        # budget to full numerical precision while clamping keeps every
+        # coordinate strictly inside [0, 1]. Rows whose solution is a pure
+        # k-subset (empty active set) already satisfy the constraint exactly.
+        active = (p_m > 0) & (p_m < 1)
+        active_size = active.sum(dim=dim, keepdim=True)
+        has_active = active_size > 0
+        n_saturated = (p_m == 1).sum(dim=dim, keepdim=True)
+        active_score_sum = (X * active).sum(dim=dim, keepdim=True)
+        safe_size = active_size.clamp_min(1).to(X.dtype)
+        tau = (active_score_sum + n_saturated.to(X.dtype)
+               - budget_expanded) / safe_size
+        p_exact = torch.clamp(X - tau, min=0, max=1)
+        p_m = torch.where(has_active, p_exact, p_m)
 
         ctx.save_for_backward(p_m)
 
@@ -249,11 +268,29 @@ class BudgetBisectFunction(Function):
 
         active = (Y > 0) & (Y < 1)
         active_size = active.sum(ctx.dim)
-        v_hat = ((dY * active).sum(ctx.dim) /
-                 active_size.to(Y.dtype).squeeze(ctx.dim)).unsqueeze(ctx.dim)
-        dX = torch.where((Y > 0) & (Y < 1), dY - v_hat, Y.new_zeros(1))
+        # Rows whose solution is a pure k-subset (no interior coordinates)
+        # have no smooth dependence; the clamped denominator keeps their
+        # gradients finite and exactly zero.
+        safe_size = active_size.clamp_min(1).to(Y.dtype)
+        v_hat = ((dY * active).sum(ctx.dim) / safe_size).unsqueeze(ctx.dim)
+        dX = torch.where(active, dY - v_hat, Y.new_zeros(1))
 
-        return dX, None, None, None, None
+        d_budget = None
+        if ctx.needs_input_grad[1]:
+            # On the smooth region, dp_i / dbudget = 1 / size_active for
+            # every active coordinate, hence the budget gradient is again
+            # v_hat. Broadcast dimensions (a budget shared by several rows or
+            # whole axes) accumulate every user's contribution.
+            d_budget = v_hat
+            for axis, size in enumerate(ctx.budget_shape):
+                if size == 1 and d_budget.shape[axis] != 1:
+                    d_budget = d_budget.sum(dim=axis, keepdim=True)
+            if len(ctx.budget_shape) == 0:
+                d_budget = d_budget.sum().reshape(())
+            else:
+                d_budget = d_budget.reshape(ctx.budget_shape)
+
+        return dX, d_budget, None, None
 
 
 def entmax_bisect(X, alpha=1.5, dim=-1, n_iter=50, ensure_sum_one=True):
@@ -384,7 +421,7 @@ def budget_bisect(X, budget=2, dim=-1, n_iter=50):
 
     using a bisection (root finding, binary search) algorithm.
 
-    This function is differentiable with respect to X.
+    This function is differentiable with respect to both X and budget.
 
     Parameters
     ----------
@@ -392,10 +429,12 @@ def budget_bisect(X, budget=2, dim=-1, n_iter=50):
         The input tensor.
 
     budget : float or torch.Tensor
-        Tensor of budget parameters (> 1) to use. If scalar
+        Tensor of budget parameters in [0, X.shape[dim]] to use. If scalar
         or python float, the same value is used for all rows, otherwise,
         it must have shape (or be expandable to)
-        budget.shape[j] == (X.shape[j] if j != dim else 1).
+        budget.shape[j] == (X.shape[j] if j != dim else 1). A scalar
+        (broadcast) budget receives the summed gradient contributions of
+        every row it is shared by.
 
     dim : int
         The dimension along which to apply budget-sparsemax.
@@ -407,7 +446,8 @@ def budget_bisect(X, budget=2, dim=-1, n_iter=50):
     Returns
     -------
     P : torch tensor, same shape as X
-        The projection result, such that P.sum(dim=dim) == budget elementwise.
+        The projection result, such that 0 <= P <= 1 elementwise and
+        P.sum(dim=dim) == budget up to full numerical precision.
     """
     return BudgetBisectFunction.apply(X, budget, dim, n_iter)
 
@@ -527,7 +567,7 @@ class BudgetBisect(nn.Module):
 
         using a bisection (root finding, binary search) algorithm.
 
-        This function is differentiable with respect to X.
+        This function is differentiable with respect to both X and budget.
 
         Parameters
         ----------
@@ -535,9 +575,9 @@ class BudgetBisect(nn.Module):
             The input tensor.
 
         budget : float or torch.Tensor
-            Tensor of budget parameters (> 1) to use. If scalar
-            or python float, the same value is used for all rows, otherwise,
-            it must have shape (or be expandable to)
+            Tensor of budget parameters in [0, X.shape[dim]] to use. If
+            scalar or python float, the same value is used for all rows,
+            otherwise, it must have shape (or be expandable to)
             budget.shape[j] == (X.shape[j] if j != dim else 1).
 
         dim : int
