@@ -8,9 +8,73 @@ https://arxiv.org/pdf/1905.05702 for detailed description.
 # Author: Vlad Niculae <vlad@vene.ro>
 # Author: Andre Martins <andre.t.martins@gmail.com>
 
+import math
+
 import torch
 import torch.nn as nn
 from torch.autograd import Function
+
+
+def _expm1_over_u(u):
+    """Compute ``expm1(u) / u`` with the removable singularity at ``u == 0``
+    filled in as ``1``.
+
+    The power series is used for small ``|u|`` where the direct quotient would
+    lose the leading term to cancellation; the direct quotient is used elsewhere.
+    Both branches are evaluated by ``torch.where`` so the caller never sees NaN
+    at ``u == 0`` in the selected result.
+    """
+    u2 = u * u
+    series = (
+        1.0
+        + u / 2.0
+        + u2 / 6.0
+        + u2 * u / 24.0
+        + u2 * u2 / 120.0
+        + u2 * u2 * u / 720.0
+        + u2 * u2 * u2 / 5040.0
+    )
+    direct = torch.expm1(u) / u
+    return torch.where(u.abs() < 1e-3, series, direct)
+
+
+def _entmax_bracket_width(eps, log_d):
+    """Width of the bisection bracket in the stable ``t`` coordinate.
+
+    With ``eps = alpha - 1`` and the substitution
+    ``tau = eps * t - 1`` the lower/upper thresholds map to
+    ``t_lo = 0`` and
+
+        W(eps) = (1 - d ** (-eps)) / eps,
+
+    whose continuous limit at ``eps = 0`` is ``log(d)`` (the softmax regime).
+    The equivalent form ``W = log(d) * expm1(-eps * log(d)) / (-eps * log(d))``
+    is evaluated through :func:`_expm1_over_u` so that ``eps == 0`` is safe.
+    """
+    u = -eps * log_d
+    return log_d * _expm1_over_u(u)
+
+
+def _stable_entmax_log_p(Xc, eps, t):
+    """Logarithm of the unnormalised alpha-entmax component in stable form.
+
+    In the ``t`` coordinate the transform is
+
+        p_i = [1 + eps * (Xc_i - t)]_+ ** (1 / eps),
+
+    so ``log p_i = log1p(eps * (Xc_i - t)) / eps``.  Using ``log1p`` keeps the
+    result accurate as ``eps -> 0`` (where the naive ``log(1 + eps*delta) / eps``
+    loses the small correction), and the ``eps == 0`` limit is simply
+    ``log p_i = Xc_i - t`` (softmax).  Non-active entries (base <= 0) yield
+    ``-inf`` and hence ``p_i = 0``.
+    """
+    delta = Xc - t
+    y = eps * delta
+    eps_safe = torch.where(eps == 0, torch.ones_like(eps), eps)
+    # Clamp at -1: log1p(-1) = -inf marks the zero (inactive) components.
+    log_base = torch.log1p(torch.clamp(y, min=-1.0))
+    log_p = log_base / eps_safe
+    return torch.where(eps == 0, delta, log_p)
 
 
 class EntmaxBisectFunction(Function):
@@ -30,41 +94,61 @@ class EntmaxBisectFunction(Function):
     def forward(cls, ctx, X, alpha=1.5, dim=-1, n_iter=50, ensure_sum_one=True):
 
         if not isinstance(alpha, torch.Tensor):
-            alpha = torch.tensor(alpha, dtype=X.dtype, device=X.device)
+            alpha = torch.as_tensor(alpha, dtype=X.dtype, device=X.device)
 
         alpha_shape = list(X.shape)
         alpha_shape[dim] = 1
         alpha = alpha.expand(*alpha_shape)
 
+        if n_iter is None:
+            n_iter = 50
+
         ctx.alpha = alpha
         ctx.dim = dim
+        # eps = alpha - 1 is the quantity that becomes singular at alpha = 1;
+        # keeping it (instead of alpha itself) lets the backward use stable
+        # endpoint-aware formulas.
+        eps = alpha - 1.0
+        ctx.eps = eps
+
         d = X.shape[dim]
+        log_d = math.log(d)
 
+        # Center the scores along the reduction dimension.  alpha-entmax is
+        # translation invariant, and centering keeps every operand O(1) even
+        # for large logits (same stability trick as softmax).
         max_val, _ = X.max(dim=dim, keepdim=True)
-        X = X * (alpha - 1)
-        max_val = max_val * (alpha - 1)
+        Xc = X - max_val
 
-        # Note: when alpha < 1, tau_lo > tau_hi. This still works since dm < 0.
-        tau_lo = max_val - cls._gp(1, alpha)
-        tau_hi = max_val - cls._gp(1 / d, alpha)
+        # Bisection in the stable t coordinate (see _entmax_bracket_width).
+        width = _entmax_bracket_width(eps, log_d)
+        t_lo = torch.zeros_like(width)
+        dm = width
 
-        # Note: f_lo should always be non-negative.
-        # f_lo = cls._p(X - tau_lo, alpha).sum(dim) - 1
-
-        dm = tau_hi - tau_lo
-
+        p_m = None
         for it in range(n_iter):
 
             dm /= 2
-            tau_m = tau_lo + dm
-            p_m = cls._p(X - tau_m, alpha)
-            f_m = p_m.sum(dim) - 1
+            t_m = t_lo + dm
+            log_p_m = _stable_entmax_log_p(Xc, eps, t_m)
+            p_m = torch.exp(log_p_m)
+            f_m = p_m.sum(dim=dim, keepdim=True) - 1
 
-            mask = (f_m >= 0).unsqueeze(dim)
-            tau_lo = torch.where(mask, tau_m, tau_lo)
+            mask = (f_m >= 0)
+            t_lo = torch.where(mask, t_m, t_lo)
 
         if ensure_sum_one:
-            p_m /= p_m.sum(dim=dim).unsqueeze(dim=dim)
+            p_m = p_m / p_m.sum(dim=dim, keepdim=True)
+
+        # Exact unit endpoint: alpha == 1 is softmax.  Replacing the rows whose
+        # exponent is exactly 1 with torch.softmax makes the agreement exact
+        # (same kernel, bitwise identical) while the stable solver above gives
+        # the smooth limit for every alpha != 1 (and the backward supplies the
+        # correct derivative at the endpoint).
+        endpoint = eps == 0
+        if bool(torch.any(endpoint)):
+            p_softmax = torch.softmax(X, dim=dim)
+            p_m = torch.where(endpoint.expand_as(X), p_softmax, p_m)
 
         ctx.save_for_backward(p_m)
 
@@ -73,32 +157,68 @@ class EntmaxBisectFunction(Function):
     @classmethod
     def backward(cls, ctx, dY):
         Y, = ctx.saved_tensors
+        eps = ctx.eps
+        dim = ctx.dim
 
-        gppr = torch.where(Y > 0, Y ** (2 - ctx.alpha), Y.new_zeros(1))
+        active = Y > 0
+        # log(Y) with inactive entries replaced by log(1) = 0, avoiding -inf.
+        log_Y = torch.log(torch.where(active, Y, torch.ones_like(Y)))
 
+        # For active components b_i = Y_i**eps = 1 + y_i with
+        # y_i = expm1(eps * log Y_i); g_i = Y_i**(1 - eps) = Y_i / b_i.
+        eps_log_Y = eps * log_Y
+        y = torch.expm1(eps_log_Y)
+        gppr = Y * torch.exp(-eps_log_Y)
+
+        # Gradient wrt X: the entmax Jacobian VJP
+        #   dX_i = g_i * (dY_i - q),  q = sum_j dY_j g_j / sum_j g_j.
         dX = dY * gppr
-        q = dX.sum(ctx.dim) / gppr.sum(ctx.dim)
-        q = q.unsqueeze(ctx.dim)
+        q = dX.sum(dim=dim, keepdim=True) / gppr.sum(dim=dim, keepdim=True)
         dX -= q * gppr
 
         d_alpha = None
         if ctx.needs_input_grad[1]:
 
-            # alpha gradient computation
-            # d_alpha = (partial_y / partial_alpha) * dY
-            # NOTE: ensure alpha is not close to 1
-            # since there is an indetermination
-            # batch_size, _ = dY.shape
+            eps0 = eps == 0
 
-            # shannon terms
-            S = torch.where(Y > 0, Y * torch.log(Y), Y.new_zeros(1))
-            # shannon entropy
-            ent = S.sum(ctx.dim).unsqueeze(ctx.dim)
-            Y_skewed = gppr / gppr.sum(ctx.dim).unsqueeze(ctx.dim)
+            # Alpha gradient via implicit differentiation of the root, expressed
+            # in the stable t coordinate.  With h_i = log p_i = log(1+y_i)/eps
+            # and delta_i = (Xc_i - t) = y_i / eps, the derivative holding t
+            # fixed is
+            #   A_i = d h_i / d eps = N(y_i) / eps**2 = delta_i**2 * R(y_i),
+            #   N(y) = y/(1+y) - log1p(y),
+            #   R(y) = N(y)/y**2 = -1/2 + (2/3)y - (3/4)y**2 + ...
+            # The series form is cancellation-free as y -> 0 (alpha -> 1); the
+            # eps == 0 limit is A_i = -(log Y_i)**2 / 2.
+            y2 = y * y
+            R_series = (
+                -0.5
+                + (2.0 / 3.0) * y
+                - (3.0 / 4.0) * y2
+                + (4.0 / 5.0) * y2 * y
+                - (5.0 / 6.0) * y2 * y2
+                + (6.0 / 7.0) * y2 * y2 * y
+                - (7.0 / 8.0) * y2 * y2 * y2
+            )
+            N = y / (1.0 + y) - torch.log1p(y)
+            R_direct = N / y2
+            R = torch.where(y.abs() < 0.1, R_series, R_direct)
 
-            d_alpha = dY * (Y - Y_skewed) / ((ctx.alpha - 1) ** 2)
-            d_alpha -= dY * (S - Y_skewed * ent) / (ctx.alpha - 1)
-            d_alpha = d_alpha.sum(ctx.dim).unsqueeze(ctx.dim)
+            eps_safe = torch.where(eps0, torch.ones_like(eps), eps)
+            delta = y / eps_safe
+            delta = torch.where(eps0, log_Y, delta)
+
+            A = delta * delta * R
+            A = torch.where(eps0, -0.5 * log_Y * log_Y, A)
+            A = torch.where(active, A, torch.zeros_like(A))
+
+            # Root derivative: t_eps = sum_i Y_i A_i / sum_i g_i, and
+            #   d alpha contribution per component = Y_i A_i - t_eps * g_i.
+            G = gppr.sum(dim=dim, keepdim=True)
+            t_eps = (Y * A).sum(dim=dim, keepdim=True) / G
+
+            d_alpha = (dY * Y * A).sum(dim=dim, keepdim=True)
+            d_alpha -= t_eps * (dY * gppr).sum(dim=dim, keepdim=True)
 
         return dX, d_alpha, None, None, None
 
@@ -274,13 +394,17 @@ def entmax_bisect(X, alpha=1.5, dim=-1, n_iter=50, ensure_sum_one=True):
         The input tensor.
 
     alpha : float or torch.Tensor
-        Tensor of alpha parameters (> 1) to use. If scalar
+        Tensor of alpha parameters (>= 1) to use. If scalar
         or python float, the same value is used for all rows, otherwise,
         it must have shape (or be expandable to)
         alpha.shape[j] == (X.shape[j] if j != dim else 1)
-        A value of alpha=2 corresponds to sparsemax, and alpha=1 would in theory recover
-        softmax. For numeric reasons, this algorithm does not work with `alpha=1`: if you
-        want softmax, we recommend `torch.nn.softmax`.
+        A value of alpha=2 corresponds to sparsemax, and alpha=1 recovers
+        softmax exactly: the endpoint is handled with a stable reformulation
+        and the forward output is identical to ``torch.nn.functional.softmax``
+        (up to floating-point rounding).  Gradients with respect to alpha are
+        continuous and finite all the way to alpha=1; the same alpha tensor
+        shared by several rows/heads receives the accumulated gradient.
+        Values of alpha slightly below 1 are also supported by the bisection.
 
     dim : int
         The dimension along which to apply alpha-entmax.
@@ -451,13 +575,13 @@ class EntmaxBisect(nn.Module):
         Parameters
         ----------
         alpha : float or torch.Tensor
-            Tensor of alpha parameters (> 1) to use. If scalar
+            Tensor of alpha parameters (>= 1) to use. If scalar
             or python float, the same value is used for all rows, otherwise,
             it must have shape (or be expandable to)
-            alpha.shape[j] == (X.shape[j] if j != dim else 1)
-            A value of alpha=2 corresponds to sparsemax; and alpha=1 would in theory recover
-            softmax. For numeric reasons, this algorithm does not work with `alpha=1`; if you
-            want softmax, we recommend `torch.nn.softmax`.
+            alpha.shape[j] == (X.shape[j] if j != dim else 1).
+            A value of alpha=2 corresponds to sparsemax; alpha=1 recovers
+            softmax exactly and the alpha gradient stays finite and accurate
+            at the endpoint.
 
         dim : int
             The dimension along which to apply alpha-entmax.
